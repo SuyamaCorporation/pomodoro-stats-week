@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ポモドーロ週次統計</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  .heatmap-cell { width: 14px; height: 14px; }
+  .timer-display { font-variant-numeric: tabular-nums; }
+  button:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+</style>
+</head>
+<body class="bg-slate-50 min-h-screen text-slate-800">
+<div class="max-w-5xl mx-auto p-4 sm:p-6">
+  <header class="mb-6">
+    <h1 class="text-2xl sm:text-3xl font-bold text-slate-900">ポモドーロ週次統計</h1>
+    <p class="text-sm text-slate-600 mt-1">25分集中サイクルを記録し、曜日×時間ヒートマップで集中の傾向を可視化します。</p>
+  </header>
+
+  <section class="bg-white rounded-lg shadow p-4 sm:p-6 mb-4">
+    <div class="flex flex-col sm:flex-row gap-4 items-stretch sm:items-center">
+      <div class="flex-1">
+        <label for="taskLabel" class="block text-xs text-slate-600 mb-1">タスクラベル</label>
+        <input type="text" id="taskLabel" class="w-full border border-slate-300 rounded px-3 py-2 text-sm" placeholder="例: レポート作成" aria-label="タスクラベル">
+      </div>
+      <div class="flex items-center gap-4">
+        <div class="text-center">
+          <div class="text-xs text-slate-500">残り時間</div>
+          <div id="timerDisplay" class="timer-display text-4xl sm:text-5xl font-bold text-blue-700" aria-live="polite">25:00</div>
+        </div>
+      </div>
+    </div>
+    <div class="mt-4 flex flex-wrap gap-2">
+      <button id="startBtn" class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm font-medium" aria-label="タイマー開始">開始</button>
+      <button id="pauseBtn" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded text-sm font-medium" aria-label="一時停止" disabled>一時停止</button>
+      <button id="abortBtn" class="px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded text-sm font-medium" aria-label="中断" disabled>中断</button>
+      <button id="resetBtn" class="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded text-sm font-medium" aria-label="リセット">リセット</button>
+      <span id="statusMsg" class="ml-auto text-sm text-slate-600 self-center" aria-live="polite">停止中</span>
+    </div>
+  </section>
+
+  <section class="bg-white rounded-lg shadow p-4 sm:p-6 mb-4">
+    <h2 class="text-lg font-bold mb-3">週次ヒートマップ（曜日×時間）</h2>
+    <div class="overflow-x-auto">
+      <div id="heatmap" class="inline-block" role="img" aria-label="曜日×時間のポモドーロ完了ヒートマップ"></div>
+    </div>
+    <div class="mt-3 flex items-center gap-2 text-xs text-slate-600">
+      <span>少</span>
+      <span class="heatmap-cell inline-block bg-slate-100 border border-slate-200"></span>
+      <span class="heatmap-cell inline-block bg-blue-200"></span>
+      <span class="heatmap-cell inline-block bg-blue-400"></span>
+      <span class="heatmap-cell inline-block bg-blue-600"></span>
+      <span class="heatmap-cell inline-block bg-blue-800"></span>
+      <span>多</span>
+    </div>
+  </section>
+
+  <section class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+    <div class="bg-white rounded-lg shadow p-4 sm:p-6">
+      <h2 class="text-lg font-bold mb-3">タスク別合計時間</h2>
+      <div class="flex flex-col sm:flex-row gap-4 items-center">
+        <svg id="pie" width="180" height="180" viewBox="0 0 180 180" role="img" aria-label="タスク別合計時間円グラフ"></svg>
+        <ul id="pieLegend" class="text-xs text-slate-700 space-y-1 flex-1"></ul>
+      </div>
+    </div>
+    <div class="bg-white rounded-lg shadow p-4 sm:p-6">
+      <h2 class="text-lg font-bold mb-3">13週推移</h2>
+      <svg id="line" width="100%" height="180" viewBox="0 0 400 180" role="img" aria-label="13週ポモドーロ完了数推移"></svg>
+    </div>
+  </section>
+
+  <section class="bg-white rounded-lg shadow p-4 sm:p-6 mb-4">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-lg font-bold">記録一覧（最新20件）</h2>
+      <button id="clearAll" class="text-xs text-red-600 hover:text-red-800" aria-label="全データ削除">全削除</button>
+    </div>
+    <ul id="logList" class="text-sm text-slate-700 space-y-1 max-h-60 overflow-y-auto"></ul>
+  </section>
+
+  <footer class="text-xs text-slate-500 mt-6">localStorage に自動保存されます。完了時 880Hz サイン波が 1 秒鳴ります。</footer>
+</div>
+
+<script>
+const STORAGE_KEY = 'pomodoro-stats-week-v1';
+const DURATION = 25 * 60;
+let remaining = DURATION;
+let timerId = null;
+let running = false;
+let paused = false;
+let startTime = null;
+
+function loadLog() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); }
+  catch { return []; }
+}
+function saveLog(arr) { localStorage.setItem(STORAGE_KEY, JSON.stringify(arr)); }
+
+function fmt(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function updateDisplay() {
+  document.getElementById('timerDisplay').textContent = fmt(remaining);
+}
+
+function playChime() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 880;
+    gain.gain.setValueAtTime(0.3, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 1);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 1);
+    setTimeout(() => ctx.close(), 1200);
+  } catch (e) { /* noop */ }
+}
+
+function start() {
+  if (running && !paused) return;
+  if (!running) startTime = Date.now();
+  running = true;
+  paused = false;
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('pauseBtn').disabled = false;
+  document.getElementById('abortBtn').disabled = false;
+  document.getElementById('statusMsg').textContent = '集中中';
+  timerId = setInterval(() => {
+    remaining--;
+    updateDisplay();
+    if (remaining <= 0) {
+      clearInterval(timerId);
+      timerId = null;
+      complete();
+    }
+  }, 1000);
+}
+
+function pause() {
+  if (!running) return;
+  if (paused) {
+    start();
+  } else {
+    paused = true;
+    clearInterval(timerId);
+    timerId = null;
+    document.getElementById('startBtn').disabled = false;
+    document.getElementById('statusMsg').textContent = '一時停止中';
+  }
+}
+
+function abort() {
+  if (!running) return;
+  clearInterval(timerId);
+  timerId = null;
+  const label = document.getElementById('taskLabel').value.trim() || '無名';
+  const log = loadLog();
+  log.push({ ts: Date.now(), label, status: 'aborted', elapsed: DURATION - remaining });
+  saveLog(log);
+  resetTimer();
+  document.getElementById('statusMsg').textContent = '中断記録';
+  refresh();
+}
+
+function complete() {
+  const label = document.getElementById('taskLabel').value.trim() || '無名';
+  const log = loadLog();
+  log.push({ ts: Date.now(), label, status: 'completed', elapsed: DURATION });
+  saveLog(log);
+  playChime();
+  resetTimer();
+  document.getElementById('statusMsg').textContent = '完了！';
+  refresh();
+}
+
+function resetTimer() {
+  remaining = DURATION;
+  running = false;
+  paused = false;
+  updateDisplay();
+  document.getElementById('startBtn').disabled = false;
+  document.getElementById('pauseBtn').disabled = true;
+  document.getElementById('abortBtn').disabled = true;
+}
+
+function renderHeatmap() {
+  const log = loadLog().filter((l) => l.status === 'completed');
+  const grid = {};
+  log.forEach((l) => {
+    const d = new Date(l.ts);
+    const day = d.getDay();
+    const hour = d.getHours();
+    const key = `${day}-${hour}`;
+    grid[key] = (grid[key] || 0) + 1;
+  });
+  const max = Math.max(1, ...Object.values(grid));
+  const days = ['日', '月', '火', '水', '木', '金', '土'];
+  let html = '<table class="border-collapse"><thead><tr><th class="text-xs text-slate-500 px-1"></th>';
+  for (let h = 0; h < 24; h++) html += `<th class="text-xs text-slate-400 px-0.5 font-normal">${h}</th>`;
+  html += '</tr></thead><tbody>';
+  for (let d = 0; d < 7; d++) {
+    html += `<tr><th class="text-xs text-slate-600 px-1 text-right">${days[d]}</th>`;
+    for (let h = 0; h < 24; h++) {
+      const count = grid[`${d}-${h}`] || 0;
+      const intensity = count === 0 ? 0 : Math.ceil((count / max) * 4);
+      const cls = ['bg-slate-100 border border-slate-200', 'bg-blue-200', 'bg-blue-400', 'bg-blue-600', 'bg-blue-800'][intensity];
+      html += `<td><div class="heatmap-cell ${cls}" title="${days[d]} ${h}時: ${count}回" aria-label="${days[d]}${h}時 ${count}回"></div></td>`;
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table>';
+  document.getElementById('heatmap').innerHTML = html;
+}
+
+function renderPie() {
+  const log = loadLog().filter((l) => l.status === 'completed');
+  const totals = {};
+  log.forEach((l) => { totals[l.label] = (totals[l.label] || 0) + l.elapsed; });
+  const entries = Object.entries(totals).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const sum = entries.reduce((s, e) => s + e[1], 0);
+  const svg = document.getElementById('pie');
+  const legend = document.getElementById('pieLegend');
+  svg.innerHTML = '';
+  legend.innerHTML = '';
+  if (sum === 0) {
+    svg.innerHTML = '<circle cx="90" cy="90" r="70" fill="#f1f5f9"/><text x="90" y="95" text-anchor="middle" fill="#94a3b8" font-size="12">データなし</text>';
+    return;
+  }
+  const colors = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316'];
+  let acc = 0;
+  entries.forEach(([label, val], i) => {
+    const frac = val / sum;
+    const a1 = acc * 2 * Math.PI - Math.PI / 2;
+    const a2 = (acc + frac) * 2 * Math.PI - Math.PI / 2;
+    const x1 = 90 + 70 * Math.cos(a1);
+    const y1 = 90 + 70 * Math.sin(a1);
+    const x2 = 90 + 70 * Math.cos(a2);
+    const y2 = 90 + 70 * Math.sin(a2);
+    const large = frac > 0.5 ? 1 : 0;
+    const path = `M 90 90 L ${x1} ${y1} A 70 70 0 ${large} 1 ${x2} ${y2} Z`;
+    svg.insertAdjacentHTML('beforeend', `<path d="${path}" fill="${colors[i % colors.length]}" stroke="#fff" stroke-width="2"/>`);
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="inline-block w-3 h-3 align-middle mr-1" style="background:${colors[i % colors.length]}"></span>${escapeHtml(label)} <span class="text-slate-500">${Math.round(val / 60)}分 (${Math.round(frac * 100)}%)</span>`;
+    legend.appendChild(li);
+    acc += frac;
+  });
+}
+
+function renderLine() {
+  const log = loadLog().filter((l) => l.status === 'completed');
+  const weeks = new Array(13).fill(0);
+  const now = new Date();
+  const oneWeek = 7 * 24 * 3600 * 1000;
+  log.forEach((l) => {
+    const diff = now - l.ts;
+    const idx = 12 - Math.floor(diff / oneWeek);
+    if (idx >= 0 && idx < 13) weeks[idx]++;
+  });
+  const svg = document.getElementById('line');
+  const max = Math.max(1, ...weeks);
+  const w = 400, h = 180, pad = 24;
+  let html = '';
+  for (let i = 0; i <= 4; i++) {
+    const y = pad + (h - pad * 2) * (i / 4);
+    html += `<line x1="${pad}" y1="${y}" x2="${w - pad}" y2="${y}" stroke="#e2e8f0"/>`;
+  }
+  const points = weeks.map((v, i) => {
+    const x = pad + (w - pad * 2) * (i / 12);
+    const y = h - pad - (h - pad * 2) * (v / max);
+    return [x, y];
+  });
+  const polyline = points.map((p) => p.join(',')).join(' ');
+  html += `<polyline points="${polyline}" fill="none" stroke="#3b82f6" stroke-width="2"/>`;
+  points.forEach((p, i) => {
+    html += `<circle cx="${p[0]}" cy="${p[1]}" r="3" fill="#3b82f6"><title>${i === 12 ? '今週' : (12 - i) + '週前'}: ${weeks[i]}回</title></circle>`;
+  });
+  html += `<text x="${pad}" y="${h - 4}" font-size="10" fill="#64748b">12週前</text>`;
+  html += `<text x="${w - pad - 30}" y="${h - 4}" font-size="10" fill="#64748b">今週</text>`;
+  html += `<text x="4" y="${pad + 4}" font-size="10" fill="#64748b">${max}</text>`;
+  svg.innerHTML = html;
+}
+
+function renderLog() {
+  const log = loadLog().slice(-20).reverse();
+  const ul = document.getElementById('logList');
+  if (log.length === 0) {
+    ul.innerHTML = '<li class="text-slate-400">記録なし</li>';
+    return;
+  }
+  ul.innerHTML = log.map((l) => {
+    const d = new Date(l.ts);
+    const stamp = `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const tag = l.status === 'completed' ? '<span class="text-emerald-600 font-medium">完了</span>' : '<span class="text-amber-600 font-medium">中断</span>';
+    return `<li class="border-b border-slate-100 pb-1">${stamp} ${tag} ${escapeHtml(l.label)} <span class="text-slate-500">(${Math.round(l.elapsed / 60)}分)</span></li>`;
+  }).join('');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function refresh() {
+  renderHeatmap();
+  renderPie();
+  renderLine();
+  renderLog();
+}
+
+document.getElementById('startBtn').addEventListener('click', start);
+document.getElementById('pauseBtn').addEventListener('click', pause);
+document.getElementById('abortBtn').addEventListener('click', abort);
+document.getElementById('resetBtn').addEventListener('click', () => {
+  if (running) { clearInterval(timerId); timerId = null; }
+  resetTimer();
+  document.getElementById('statusMsg').textContent = '停止中';
+});
+document.getElementById('clearAll').addEventListener('click', () => {
+  if (!confirm('全データを削除しますか？')) return;
+  saveLog([]);
+  refresh();
+});
+
+updateDisplay();
+refresh();
+</script>
+</body>
+</html>
